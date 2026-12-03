@@ -5,15 +5,18 @@ use sixel_sys::*;
 use std::cell::Cell;
 use std::os::raw;
 use std::path::Path;
+use std::rc::Rc;
 
 pub struct Encoder {
     encoder: *mut sixel_sys::Encoder,
+    clones: Rc<()>,
 }
 
 impl Encoder {
     pub fn new() -> Status<Encoder> {
         use std::ptr;
 
+        let clones = Rc::new(());
         let mut encoder: *mut sixel_sys::Encoder = ptr::null_mut() as *mut _;
 
         unsafe {
@@ -22,17 +25,18 @@ impl Encoder {
             status::from_libsixel(result)?;
         }
 
-        Ok(Encoder { encoder })
+        Ok(Encoder { encoder, clones })
     }
 
     #[deprecated]
     pub fn create() -> Encoder {
+        let clones = Rc::new(());
         let encoder;
         unsafe {
             encoder = sixel_encoder_create();
         }
 
-        Encoder { encoder }
+        Encoder { encoder, clones }
     }
 
     pub fn encode_file(&self, source: &Path) -> Status<()> {
@@ -425,22 +429,24 @@ impl Encoder {
     }
 }
 
+// libsixel's reference count is an unchecked `unsigned int` that can wrap
+// around, so clones share one native reference, counted with `Rc`, and the
+// last clone to be dropped releases it.
 impl Clone for Encoder {
     fn clone(&self) -> Encoder {
-        unsafe {
-            sixel_encoder_ref(self.encoder);
-        }
-
         Encoder {
             encoder: self.encoder,
+            clones: Rc::clone(&self.clones),
         }
     }
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        unsafe {
-            sixel_encoder_unref(self.encoder);
+        if Rc::strong_count(&self.clones) == 1 {
+            unsafe {
+                sixel_encoder_unref(self.encoder);
+            }
         }
     }
 }
@@ -637,5 +643,30 @@ impl QuickFrame {
         let col_pos = column * pix_depth;
 
         self.pixels[row_start + col_pos + depth] = color;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_and_drop_in_any_order() {
+        let a = Encoder::new().unwrap();
+        let b = a.clone();
+        let c = b.clone();
+        assert_eq!(a.encoder, c.encoder);
+        assert_eq!(Rc::strong_count(&a.clones), 3);
+
+        drop(a);
+        b.set_num_colors(16).unwrap();
+        drop(c);
+        b.set_num_colors(32).unwrap();
+        assert_eq!(Rc::strong_count(&b.clones), 1);
+        drop(b);
+
+        let a = Encoder::new().unwrap();
+        drop(a.clone());
+        a.set_num_colors(16).unwrap();
     }
 }
